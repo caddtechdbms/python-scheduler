@@ -1,31 +1,19 @@
-name: Run Python Twice Daily v2
+name: Run Python - automation test
 
 on:
   schedule:
-    - cron '30 12 * * *'
+    - cron: '*/5 * * * *'   # every 5 minutes (testing)
   workflow_dispatch:
 
 jobs:
-  run:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
+      - name: Show run info
         run: |
-          pip install -r requirements.txt
-          playwright install chromium
-
-      - name: Run Python script
-        env:
-          CORP_ID: ${{ secrets.CORP_ID }}
-          ETIME_USERNAME: ${{ secrets.ETIME_USERNAME }}
-          ETIME_PASSWORD: ${{ secrets.ETIME_PASSWORD }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-        run: python main.py
+          echo "GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME"
+          echo "UTC: $(date -u +'%Y-%m-%d %H:%M:%S %Z')"
+          TZ='Asia/Kolkata' date +"IST: %Y-%m-%d %H:%M:%S %Z"
+          echo "GITHUB_SHA=$GITHUB_SHA"
+          echo "=== Automatic run OK ==="
