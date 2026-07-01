@@ -2,7 +2,7 @@ name: Run Python Twice Daily v2
 
 on:
   schedule:
-    - cron: '30 11 * * *'
+    - cron '30 12 * * *'
   workflow_dispatch:
 
 jobs:
