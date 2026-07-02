@@ -3,6 +3,7 @@ import os
 import re
 import random
 import pandas as pd
+from datetime import date
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
 from supabase import create_client, Client
 
@@ -134,6 +135,13 @@ def process_monthly_report(file_path: str):
         total_rows = len(raw)
         print(f"  Total raw rows: {total_rows}")
 
+        # Cutoff = today's date (extraction date). Any row after this is
+        # future data (the monthly report includes the whole month, e.g.
+        # 1/07/26 to 31/07/26, even though only days up to "today" have
+        # actually happened) — so we skip anything past the cutoff.
+        cutoff_date = date.today().isoformat()
+        print(f"  📅 Cutoff date (extraction date): {cutoff_date}")
+
         # Find all "Empcode" rows — each marks a new employee block
         emp_block_starts = []
         for i, row in raw.iterrows():
@@ -147,6 +155,7 @@ def process_monthly_report(file_path: str):
             return
 
         all_records = []
+        skipped_future = 0
 
         for block_idx, start_row in enumerate(emp_block_starts):
             end_row = emp_block_starts[block_idx + 1] if block_idx + 1 < len(emp_block_starts) else total_rows
@@ -179,6 +188,12 @@ def process_monthly_report(file_path: str):
                 iso_date = to_date(row.get(col_date, ""))
                 if not iso_date:
                     continue
+
+                # ── Skip rows beyond the extraction date ──
+                if iso_date > cutoff_date:
+                    skipped_future += 1
+                    continue
+
                 checkin  = to_time(row.get(col_in, ""))
                 checkout = to_time(row.get(col_out, ""))
                 work_ot  = to_hours(row.get(col_workot, 0))
@@ -189,10 +204,13 @@ def process_monthly_report(file_path: str):
                 })
                 rows_added += 1
 
+            print(f"  → {rows_added} rows collected for {name}")
+
+        print(f"\n  🚫 Skipped {skipped_future} future-dated rows (after {cutoff_date}).")
+
         # Assign IDs from 1
         for i, rec in enumerate(all_records):
             rec["id"] = i + 1
-            print(f"  → {rows_added} rows collected for {name}")
 
         if all_records:
             print(f"\n  ↑ Inserting {len(all_records)} rows → emp_monthly …")
