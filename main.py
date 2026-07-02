@@ -3,7 +3,10 @@ import os
 import re
 import random
 import pandas as pd
-from datetime import date
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
 from supabase import create_client, Client
 
@@ -135,12 +138,15 @@ def process_monthly_report(file_path: str):
         total_rows = len(raw)
         print(f"  Total raw rows: {total_rows}")
 
-        # Cutoff = today's date (extraction date). Any row after this is
-        # future data (the monthly report includes the whole month, e.g.
-        # 1/07/26 to 31/07/26, even though only days up to "today" have
-        # actually happened) — so we skip anything past the cutoff.
-        cutoff_date = date.today().isoformat()
-        print(f"  📅 Cutoff date (extraction date): {cutoff_date}")
+        # Cutoff = today's date (extraction date), computed in IST so it
+        # matches India regardless of the server's own timezone (e.g. a
+        # UTC-based host would otherwise be a day "behind" and wrongly
+        # exclude today's row too). The monthly report covers the whole
+        # month, e.g. 1/07/26 to 31/07/26, even though only days up to
+        # "today" have actually happened — so we skip anything AFTER
+        # today, but keep today's row.
+        cutoff_date = datetime.now(IST).date().isoformat()
+        print(f"  📅 Cutoff date (extraction date, IST): {cutoff_date}")
 
         # Find all "Empcode" rows — each marks a new employee block
         emp_block_starts = []
