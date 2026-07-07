@@ -1,3 +1,5 @@
+from dotenv import load_dotenv
+load_dotenv()  # Loads variables from .env file
 import asyncio
 import os
 import re
@@ -13,6 +15,7 @@ from supabase import create_client, Client
 # ──────────────────────────────────────────────────────────────
 # CONFIGURATION
 # ──────────────────────────────────────────────────────────────
+TEST_MODE=true
 PORTAL_URL   = "https://www.etimeoffice.com/Login/loginCheck"
 CORP_ID = os.environ["CORP_ID"]
 USERNAME = os.environ["ETIME_USERNAME"]
@@ -646,23 +649,9 @@ async def set_punch_date(page, target_date: date):
             pass
 
     return True
-
-
 # ── Main ──────────────────────────────────────────────────────
 
 async def main():
-    # ── 0. Time-of-day gate (runs once a day, only at RUN_HOUR IST) ──
-    now_ist = datetime.now(IST)
-    print(f"\n🕒 Current time (IST): {now_ist.strftime('%Y-%m-%d %H:%M:%S')}")
-    if TEST_MODE:
-        print(f"  🧪 TEST_MODE=true — bypassing the {RUN_HOUR}:00 IST time check.")
-    elif now_ist.hour != RUN_HOUR:
-        print(f"  ⏰ Not the scheduled hour (target={RUN_HOUR}:00 IST). Skipping run.")
-        print("     Set TEST_MODE=true in the environment to force a run for testing.")
-        return
-    else:
-        print(f"  ✅ It's {RUN_HOUR}:00 IST — proceeding with the scrape.")
-
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(accept_downloads=True)
@@ -721,6 +710,24 @@ async def main():
         await asyncio.sleep(2)
 
         # ── 4. Previous 6 Months (Punch Date = day 1 of each month) ──
+        # THIS BLOCK ONLY is restricted to RUN_HOUR (default 6 PM IST).
+        # Daily + current-month Monthly above always run regardless.
+        # Set TEST_MODE=true to bypass the hour check while testing.
+        now_ist = datetime.now(IST)
+        print(f"\n🕒 Current time (IST): {now_ist.strftime('%Y-%m-%d %H:%M:%S')}")
+        if TEST_MODE:
+            print(f"  🧪 TEST_MODE=true — bypassing the {RUN_HOUR}:00 IST time check.")
+        elif now_ist.hour != RUN_HOUR:
+            print(f"  ⏰ Not the scheduled hour (target={RUN_HOUR}:00 IST). "
+                  f"Skipping the 6-month history scrape this run.")
+            print("     Set TEST_MODE=true in the environment to force it for testing.")
+            print("\n[4/5] ✅ Skipped (not RUN_HOUR).")
+            print("\n[5/5] ✅ All done.")
+            await browser.close()
+            return
+        else:
+            print(f"  ✅ It's {RUN_HOUR}:00 IST — proceeding with the 6-month history scrape.")
+
         print("\n[4/5] Previous 6 Months Report …")
         today_ist = datetime.now(IST).date()
         for i in range(1, 7):
@@ -749,7 +756,5 @@ async def main():
         # ── Done ───────────────────────────────────────────────
         print("\n[5/5] ✅ All done.")
         await browser.close()
-
-
 if __name__ == "__main__":
     asyncio.run(main())
