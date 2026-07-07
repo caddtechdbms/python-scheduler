@@ -45,6 +45,8 @@ def to_hours(val) -> float:
 
 
 def to_time(val) -> str:
+    """Same as before: returns '00:00:00' for blank/missing values.
+    Used for the checkin/checkout (first-in/last-out) summary columns."""
     s = str(val).strip() if not pd.isna(val) else ""
     if s in ("", "--:--", "--", "nan"):
         return "00:00:00"
@@ -53,6 +55,20 @@ def to_time(val) -> str:
     if re.match(r"^\d{1,2}:\d{2}:\d{2}$", s):
         return s
     return "00:00:00"
+
+
+def to_time_or_none(val):
+    """Like to_time(), but returns None instead of '00:00:00' for blanks,
+    so we can tell 'no punch here' apart from 'midnight'. Used when
+    building the multi-punch list."""
+    s = str(val).strip() if not pd.isna(val) else ""
+    if s in ("", "--:--", "--", "nan"):
+        return None
+    if re.match(r"^\d{1,2}:\d{2}$", s):
+        return f"{s}:00"
+    if re.match(r"^\d{1,2}:\d{2}:\d{2}$", s):
+        return s
+    return None
 
 
 def to_date(val) -> str | None:
@@ -64,6 +80,45 @@ def to_date(val) -> str | None:
     except Exception:
         pass
     return None
+
+
+# ── Multi-punch helpers ─────────────────────────────────────────
+# The eTimeOffice sheet lays columns out left-to-right as:
+#   INTime, Out1, In2, Out2, In3, Out3, ... In8, OUTTime
+# i.e. an alternating stream of IN columns and OUT columns, not
+# strictly paired by number (In2 pairs with Out2, but the very first
+# IN is "INTime" and the very last OUT is "OUTTime"). So instead of
+# matching by number, we walk the columns in sheet order and pair
+# each IN with the next OUT that follows it.
+
+def classify_inout_columns(columns):
+    """Return an ordered list of (col_name, 'in'|'out') for every
+    IN/OUT time column, preserving the left-to-right sheet order."""
+    result = []
+    for c in columns:
+        cl = str(c).strip().lower().replace(" ", "")
+        if cl in ("intime", "in") or re.match(r"^in\d+$", cl):
+            result.append((c, "in"))
+        elif cl in ("outtime", "out") or re.match(r"^out\d+$", cl):
+            result.append((c, "out"))
+    return result
+
+
+def extract_punches(row, inout_cols):
+    """Given a row and the ordered in/out column list, build the list
+    of {"in": ..., "out": ...} punch pairs actually used that day."""
+    punches = []
+    pending_in = None
+    for col, kind in inout_cols:
+        val = to_time_or_none(row.get(col, ""))
+        if kind == "in":
+            if val:
+                pending_in = val
+        else:  # out
+            if val and pending_in:
+                punches.append({"in": pending_in, "out": val})
+                pending_in = None
+    return punches
 
 
 # ── Excel parsers ─────────────────────────────────────────────
@@ -92,6 +147,9 @@ def process_daily_report(file_path: str):
         df.columns = [str(c).strip() for c in df.columns]
         print(f"  Columns: {list(df.columns)}")
 
+        inout_cols = classify_inout_columns(df.columns)
+        print(f"  IN/OUT columns detected (in sheet order): {inout_cols}")
+
         records = []
         row_id = 1
         for _, row in df.iterrows():
@@ -106,15 +164,17 @@ def process_daily_report(file_path: str):
             checkin  = to_time(row.get("INTime", ""))
             checkout = to_time(row.get("OUTTime", ""))
             work_ot  = to_hours(row.get("Work+OT", 0))
+            punches  = extract_punches(row, inout_cols)
 
             records.append({
                 "id": row_id,
                 "empid": empid, "name": name,
                 "checkin": checkin, "checkout": checkout,
                 "work_ot": work_ot, "date": report_date,
+                "punches": punches,
             })
             row_id += 1
-            print(f"    {empid}  {name}  in={checkin}  out={checkout}  wot={work_ot}")
+            print(f"    {empid}  {name}  in={checkin}  out={checkout}  wot={work_ot}  punches={punches}")
 
         if records:
             print(f"  ↑ Inserting {len(records)} rows → emp_attendance …")
@@ -189,6 +249,11 @@ def process_monthly_report(file_path: str):
             col_workot = next((c for c in actual_cols if "work" in c.lower() and "ot" in c.lower()), "Work+OT")
             print(f"  Mapped cols → date='{col_date}'  in='{col_in}'  out='{col_out}'  workot='{col_workot}'")
 
+            # Same left-to-right IN/OUT pairing as the daily report,
+            # computed per block since each employee's block re-declares headers.
+            inout_cols = classify_inout_columns(actual_cols)
+            print(f"  IN/OUT columns detected (block order): {inout_cols}")
+
             rows_added = 0
             for _, row in block_data.iterrows():
                 iso_date = to_date(row.get(col_date, ""))
@@ -203,10 +268,12 @@ def process_monthly_report(file_path: str):
                 checkin  = to_time(row.get(col_in, ""))
                 checkout = to_time(row.get(col_out, ""))
                 work_ot  = to_hours(row.get(col_workot, 0))
+                punches  = extract_punches(row, inout_cols)
                 all_records.append({
                     "empid": empid, "name": name,
                     "checkin": checkin, "checkout": checkout,
                     "work_ot": work_ot, "date": iso_date,
+                    "punches": punches,
                 })
                 rows_added += 1
 
