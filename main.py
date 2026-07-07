@@ -1,5 +1,3 @@
-from dotenv import load_dotenv
-load_dotenv()  # Loads variables from .env file
 import asyncio
 import os
 import re
@@ -15,7 +13,6 @@ from supabase import create_client, Client
 # ──────────────────────────────────────────────────────────────
 # CONFIGURATION
 # ──────────────────────────────────────────────────────────────
-TEST_MODE=true
 PORTAL_URL   = "https://www.etimeoffice.com/Login/loginCheck"
 CORP_ID = os.environ["CORP_ID"]
 USERNAME = os.environ["ETIME_USERNAME"]
@@ -27,17 +24,45 @@ TEMP_DIR = "./temp_downloads"
 
 # Run-once-a-day gate. Set TEST_MODE=true in the environment while testing
 # to bypass the hour check; leave it unset/false in production so the
-# scraper only actually executes when it's RUN_HOUR (24h, IST).
+# scraper only actually executes the 6-month block when it's RUN_HOUR (24h, IST).
+#
+# NOTE: default flipped to "true" per request — TEST_MODE is ON unless you
+# explicitly set TEST_MODE=false in the environment.
 RUN_HOUR  = int(os.environ.get("RUN_HOUR", "18"))          # 18 = 6:00 PM IST
-TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
+TEST_MODE = os.environ.get("TEST_MODE", "true").lower() == "true"
 # ──────────────────────────────────────────────────────────────
 
 print("=" * 60)
 print("  eTimeOffice Scraper — Starting")
+print(f"  TEST_MODE = {TEST_MODE}   RUN_HOUR = {RUN_HOUR}:00 IST")
 print("=" * 60)
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 print("✅ Supabase client ready.")
+
+
+# ── Excel reading helper (bug fix) ────────────────────────────
+# The old code hardcoded engine="xlrd", which only reads legacy .xls files.
+# If eTimeOffice ever returns a .xlsx export, that call throws and the
+# surrounding try/except silently reports "Daily error" / "Monthly error"
+# with no real diagnosis. This picks the right engine from the file
+# extension automatically (falls back to xlrd if the extension is unclear).
+
+def read_excel_auto(file_path: str, **kwargs) -> pd.DataFrame:
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext == ".xlsx":
+        engine = "openpyxl"
+    elif ext == ".xls":
+        engine = "xlrd"
+    else:
+        # Unknown/no extension (some portals stream downloads without one) —
+        # try openpyxl first since modern Excel exports are usually xlsx,
+        # fall back to xlrd if that fails.
+        try:
+            return pd.read_excel(file_path, engine="openpyxl", **kwargs)
+        except Exception:
+            engine = "xlrd"
+    return pd.read_excel(file_path, engine=engine, **kwargs)
 
 
 # ── Value helpers ─────────────────────────────────────────────
@@ -147,7 +172,7 @@ def process_daily_report(file_path: str):
         print("  🗑️  Clearing emp_attendance table …")
         supabase.table("emp_attendance").delete().neq("id", 0).execute()
         print("  ✅ emp_attendance cleared.")
-        raw = pd.read_excel(file_path, header=None, engine="xlrd")
+        raw = read_excel_auto(file_path, header=None)
 
         # Detect date from row 0
         report_date = None
@@ -161,7 +186,7 @@ def process_daily_report(file_path: str):
         print(f"  📅 Date: {report_date}")
 
         # Row 3 = headers, row 4+ = data
-        df = pd.read_excel(file_path, skiprows=3, header=0, engine="xlrd")
+        df = read_excel_auto(file_path, skiprows=3, header=0)
         df.columns = [str(c).strip() for c in df.columns]
         print(f"  Columns: {list(df.columns)}")
 
@@ -212,7 +237,7 @@ def process_monthly_report(file_path: str):
         print("  🗑️  Clearing emp_monthly table …")
         supabase.table("emp_monthly").delete().neq("id", 0).execute()
         print("  ✅ emp_monthly cleared.")
-        raw = pd.read_excel(file_path, header=None, engine="xlrd")
+        raw = read_excel_auto(file_path, header=None)
         total_rows = len(raw)
         print(f"  Total raw rows: {total_rows}")
 
@@ -336,7 +361,7 @@ def process_last6months_report(file_path: str, clear_table: bool = False):
             supabase.table("emp_last6months").delete().neq("id", 0).execute()
             print("  ✅ emp_last6months cleared.")
 
-        raw = pd.read_excel(file_path, header=None, engine="xlrd")
+        raw = read_excel_auto(file_path, header=None)
         total_rows = len(raw)
         print(f"  Total raw rows: {total_rows}")
 
@@ -649,6 +674,8 @@ async def set_punch_date(page, target_date: date):
             pass
 
     return True
+
+
 # ── Main ──────────────────────────────────────────────────────
 
 async def main():
@@ -675,7 +702,7 @@ async def main():
         print("  ✅ Logged in.")
         await asyncio.sleep(2)
 
-        # ── 2. Daily Report ────────────────────────────────────
+        # ── 2. Daily Report — ALWAYS runs, every execution ─────
         print("\n[2/5] Daily Report …")
         await nav_to_report_page(page, "Daily Report", "Daily Report")
 
@@ -698,7 +725,7 @@ async def main():
             os.remove(path)
         await asyncio.sleep(2)
 
-        # ── 3. Monthly Report (current month) ──────────────────
+        # ── 3. Monthly Report (current month) — ALWAYS runs, every execution ──
         print("\n[3/5] Monthly Report (current month) …")
         await nav_to_report_page(page, "Monthly Report", "Monthly Report")
         await select_month_inout_radio(page)
@@ -710,9 +737,11 @@ async def main():
         await asyncio.sleep(2)
 
         # ── 4. Previous 6 Months (Punch Date = day 1 of each month) ──
-        # THIS BLOCK ONLY is restricted to RUN_HOUR (default 6 PM IST).
-        # Daily + current-month Monthly above always run regardless.
-        # Set TEST_MODE=true to bypass the hour check while testing.
+        # ONLY this block is gated by RUN_HOUR. Steps [2/5] and [3/5] above
+        # already ran unconditionally, regardless of the time check below.
+        # Set TEST_MODE=true (now the default) to bypass the hour check while
+        # testing; set TEST_MODE=false in production if you want the strict
+        # once-a-day gate back.
         now_ist = datetime.now(IST)
         print(f"\n🕒 Current time (IST): {now_ist.strftime('%Y-%m-%d %H:%M:%S')}")
         if TEST_MODE:
@@ -756,5 +785,7 @@ async def main():
         # ── Done ───────────────────────────────────────────────
         print("\n[5/5] ✅ All done.")
         await browser.close()
+
+
 if __name__ == "__main__":
     asyncio.run(main())
