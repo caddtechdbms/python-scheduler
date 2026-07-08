@@ -753,7 +753,7 @@ async def set_punch_date(page, target_date: date):
 # ── Main ──────────────────────────────────────────────────────
 async def main():
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False, slow_mo=100)
+        browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(accept_downloads=True)
         page    = await context.new_page()
         page.set_default_timeout(20_000)
