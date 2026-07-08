@@ -23,13 +23,30 @@ SUPABASE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 TEMP_DIR = "./temp_downloads"
 
 RUN_HOUR  = int(os.environ.get("RUN_HOUR", "18"))          # 18 = 6:00 PM IST
-TEST_MODE = "true"
+TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
 # ──────────────────────────────────────────────────────────────
 
 print("=" * 60)
 print("  eTimeOffice Scraper — Starting")
 print(f"  TEST_MODE = {TEST_MODE}   RUN_HOUR = {RUN_HOUR}:00 IST")
 print("=" * 60)
+
+# Warn loudly at startup if the key looks like an anon key, so this is
+# never missed again in the console output.
+try:
+    import base64, json
+    payload_b64 = SUPABASE_KEY.split(".")[1]
+    payload_b64 += "=" * (-len(payload_b64) % 4)  # pad for base64
+    payload = json.loads(base64.urlsafe_b64decode(payload_b64))
+    key_role = payload.get("role", "unknown")
+    print(f"  🔑 Supabase key role detected: '{key_role}'")
+    if key_role != "service_role":
+        print("  🚨 WARNING: This is NOT a service_role key. All inserts will")
+        print("     fail with 'row-level security policy' errors. Replace")
+        print("     SUPABASE_KEY with the service_role secret from")
+        print("     Supabase Dashboard → Project Settings → API.")
+except Exception as e:
+    print(f"  ⚠️  Could not decode Supabase key to check its role: {e}")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 print("✅ Supabase client ready.")
@@ -522,6 +539,11 @@ async def select_month_inout_radio(page):
             await page.wait_for_selector(sel, timeout=4_000, state="visible")
             await page.click(sel)
             print(f"  ✅ Month IN/OUT radio selected  sel='{sel}'")
+            # Give the page a moment to redraw the Punch Date field after
+            # switching report type — this fixes cases where the date
+            # input isn't in the DOM yet right after clicking the radio.
+            await page.wait_for_load_state("networkidle")
+            await asyncio.sleep(0.5)
             return True
         except PlaywrightTimeout:
             print(f"  ⚠️  Miss: {sel}")
@@ -536,6 +558,8 @@ async def select_month_inout_radio(page):
         if re.search(r"in.?out", parent_text, re.IGNORECASE):
             await radio.click()
             print(f"     ✅ Clicked IN/OUT radio via text scan: '{parent_text.strip()[:60]}'")
+            await page.wait_for_load_state("networkidle")
+            await asyncio.sleep(0.5)
             return True
 
     print("  ⚠️  Could not find Month IN/OUT radio — downloading whatever is selected.")
@@ -543,40 +567,71 @@ async def select_month_inout_radio(page):
 
 
 # ── Calendar-driven Punch Date picker ───────────────────────────
-# The "Select Punch Date" field is a JS datepicker popup (see screenshot):
-# clicking the input opens a month grid with « / » nav arrows and day
-# cells. Typing into the field directly is unreliable because the widget
-# keeps its own internal JS state and often ignores/overwrites typed text,
-# or the input is readonly. So instead we open the popup, click « or »
-# repeatedly until the header shows the target month/year, then click
-# the "1" day cell for that month (being careful to avoid the greyed-out
-# "1" that belongs to the next month, shown with an .old/.new class in
-# most bootstrap-datepicker-style widgets).
 async def set_punch_date(page, target_date: date):
     date_str = target_date.strftime("%d/%m/%Y")
     target_month_year = target_date.strftime("%B %Y")  # e.g. "June 2026"
     print(f"\n📅 Setting Punch Date to {date_str} (target header: '{target_month_year}') …")
 
     input_selectors = [
-        'input[placeholder*="Punch" i]',
-        'input[name*="Punch" i]',
-        'input[id*="Punch" i]',
-        'input.datepicker',
+        "#processFromDate",
+        'input[id="processFromDate"]',
+        'input[name="processFromDate"]',
+        ".processFromDate input",
+        ".processFromDate .form-control",
+        ".processFromDate .input-group-addon",
+        ".processFromDate .fa-calendar-alt",
     ]
 
     opened = False
     for sel in input_selectors:
         try:
-            await page.wait_for_selector(sel, timeout=5_000, state="visible")
-            await page.click(sel)
+            locator = page.locator(sel).first
+            await locator.wait_for(state="visible", timeout=5000)
+            await locator.click(force=True)
             opened = True
             print(f"  ✅ Clicked Punch Date field to open calendar  sel='{sel}'")
             break
-        except PlaywrightTimeout:
-            print(f"  ⚠️  Miss punch date sel: {sel}")
+        except Exception as e:
+            print(f"  ⚠️  Miss punch date sel: {sel} ({e})")
 
     if not opened:
-        print("  ❌ Could not locate/open the Punch Date field.")
+        # Last resort: try clicking the field by its visible label text,
+        # since we saw in the recording it sits next to "Select Punch Date".
+        try:
+            label_el = await page.query_selector('text="Select Punch Date"')
+            if label_el:
+                # The input is usually the next sibling / nearby element.
+                sibling_input = await page.evaluate_handle(
+                    '''(el) => {
+                        const container = el.closest("div")?.parentElement || el.parentElement;
+                        return container ? container.querySelector("input") : null;
+                    }''', label_el
+                )
+                if sibling_input:
+                    await sibling_input.as_element().click()
+                    opened = True
+                    print("  ✅ Clicked Punch Date field via label-proximity fallback")
+        except Exception as e:
+            print(f"  ⚠️  Label-proximity fallback failed: {e}")
+
+    if not opened:
+        print("  ❌ Could not locate/open the Punch Date field. Dumping all inputs for inspection…")
+        try:
+            inputs = await page.query_selector_all('input')
+            for inp in inputs:
+                attrs = await page.evaluate(
+                    '''(el) => ({
+                        id: el.id, name: el.name, placeholder: el.placeholder,
+                        class: el.className, type: el.type, value: el.value
+                    })''', inp
+                )
+                print("    input:", attrs)
+            os.makedirs(TEMP_DIR, exist_ok=True)
+            debug_path = os.path.join(TEMP_DIR, f"punch_date_debug_{target_date.strftime('%Y%m')}.png")
+            await page.screenshot(path=debug_path, full_page=True)
+            print(f"  📸 Debug screenshot saved: {debug_path}")
+        except Exception as e:
+            print(f"  ⚠️  Debug dump failed: {e}")
         return False
 
     await asyncio.sleep(0.3)
@@ -632,12 +687,9 @@ async def set_punch_date(page, target_date: date):
         return False
     print(f"  ℹ️  Calendar currently showing: '{header}'")
 
-    # Compare month/year regardless of exact header formatting (e.g. "May 2026").
     def matches(hdr: str) -> bool:
-        return target_date.strftime("%b") in hdr and str(target_date.year) in hdr or target_month_year in hdr
+        return (target_date.strftime("%b") in hdr and str(target_date.year) in hdr) or target_month_year in hdr
 
-    # Figure out direction: is target before or after currently displayed month?
-    # We just try « first if target is earlier, » if later, based on string month/year parse.
     def parse_header_month_year(hdr: str):
         try:
             return datetime.strptime(hdr.strip(), "%B %Y")
@@ -673,7 +725,6 @@ async def set_punch_date(page, target_date: date):
 
     print(f"  ✅ Calendar now showing target month: '{header}'")
 
-    # Click day "1", excluding greyed-out cells from adjacent months
     day_selectors = [
         'td.day:not(.old):not(.new):text-is("1")',
         'td:not(.old):not(.new):text-is("1")',
@@ -687,7 +738,6 @@ async def set_punch_date(page, target_date: date):
     print(f"  ✅ Selected {date_str} via calendar UI")
     await asyncio.sleep(0.3)
 
-    # Some portals need an explicit "Go"/"Search" click before the grid refreshes.
     for sel in ['button:has-text("Go")', 'button:has-text("Search")',
                 'input[value*="Go"]', '#btnGo', '#btnSearch']:
         try:
@@ -775,7 +825,7 @@ async def main():
         else:
             print(f"  ✅ It's {RUN_HOUR}:00 IST — proceeding with the history scrape.")
 
-        NUM_PREV_MONTHS = 2  # previous 2 months
+        NUM_PREV_MONTHS = 3  # previous 3 months
         print(f"\n[4/5] Previous {NUM_PREV_MONTHS} Months Report …")
         today_ist = datetime.now(IST).date()
         for i in range(1, NUM_PREV_MONTHS + 1):
@@ -785,21 +835,20 @@ async def main():
 
             await nav_to_report_page(page, "Monthly Report", "Monthly Report")
             await select_month_inout_radio(page)
+
             date_ok = await set_punch_date(page, target_month_first_day)
             if not date_ok:
                 print(f"  ⚠️  Could not set Punch Date for {target_label} — "
-                      f"skipping this month rather than risking wrong data.")
+                   f"skipping this month rather than risking wrong data.")
                 continue
-            await asyncio.sleep(0.5)
+
+            await page.wait_for_load_state("networkidle")
+            await page.wait_for_timeout(1000)
+            await select_month_inout_radio(page)
+            await page.wait_for_timeout(500)
 
             path = await select_excel_and_download(page, f"Month-{target_label}")
             if path:
-                # Debug check: confirm the file we actually got covers the
-                # month we asked for, not the current month. Compare using
-                # matching DD/MM/YYYY-style formats (target_label is
-                # YYYY-MM, found_dates are DD/MM/YYYY — so we build a
-                # comparable MM/YYYY string instead of substring-matching
-                # mismatched formats).
                 try:
                     check_raw = read_excel_auto(path, header=None, nrows=5)
                     check_text = " ".join(
