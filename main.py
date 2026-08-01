@@ -2,6 +2,8 @@ import asyncio
 import os
 import re
 import random
+import sys
+import traceback
 import pandas as pd
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
@@ -13,8 +15,26 @@ from supabase import create_client, Client
 # ──────────────────────────────────────────────────────────────
 # CONFIGURATION
 # ──────────────────────────────────────────────────────────────
-PORTAL_URL   = "https://www.etimeoffice.com/Login/loginCheck"
-CORP_ID = os.environ["CORP_ID"]
+PORTAL_URL = "https://www.etimeoffice.com/Login/loginCheck"
+
+# ── Fail loudly and clearly if any required env var is missing,
+#    instead of a bare KeyError traceback ──
+REQUIRED_ENV_VARS = [
+    "CORP_ID", "ETIME_USERNAME", "ETIME_PASSWORD",
+    "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY",
+]
+missing = [v for v in REQUIRED_ENV_VARS if not os.environ.get(v)]
+if missing:
+    print("=" * 60)
+    print("  ❌ MISSING ENVIRONMENT VARIABLES")
+    print("=" * 60)
+    for v in missing:
+        print(f"    - {v}")
+    print("\n  Set these as GitHub Actions secrets and reference them in")
+    print("  the workflow's `env:` block.")
+    sys.exit(1)
+
+CORP_ID  = os.environ["CORP_ID"]
 USERNAME = os.environ["ETIME_USERNAME"]
 PASSWORD = os.environ["ETIME_PASSWORD"]
 
@@ -22,21 +42,18 @@ SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 TEMP_DIR = "./temp_downloads"
 
-RUN_HOUR  = int(os.environ.get("RUN_HOUR", "18"))          # 18 = 6:00 PM IST
+RUN_HOUR  = int(os.environ.get("RUN_HOUR", "18"))
 TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
-# ──────────────────────────────────────────────────────────────
 
 print("=" * 60)
 print("  eTimeOffice Scraper — Starting")
 print(f"  TEST_MODE = {TEST_MODE}   RUN_HOUR = {RUN_HOUR}:00 IST")
 print("=" * 60)
 
-# Warn loudly at startup if the key looks like an anon key, so this is
-# never missed again in the console output.
 try:
     import base64, json
     payload_b64 = SUPABASE_KEY.split(".")[1]
-    payload_b64 += "=" * (-len(payload_b64) % 4)  # pad for base64
+    payload_b64 += "=" * (-len(payload_b64) % 4)
     payload = json.loads(base64.urlsafe_b64decode(payload_b64))
     key_role = payload.get("role", "unknown")
     print(f"  🔑 Supabase key role detected: '{key_role}'")
@@ -139,14 +156,14 @@ def extract_punches(row, inout_cols):
         if kind == "in":
             if val:
                 pending_in = val
-        else:  # out
+        else:
             if val and pending_in:
                 punches.append({"in": pending_in, "out": val})
                 pending_in = None
     return punches
 
 
-# ── Excel parsers ─────────────────────────────────────────────
+# ── Excel parsers (unchanged logic) ─────────────────────────────
 def process_daily_report(file_path: str):
     print("\n🔍 Parsing Daily Report …")
     try:
@@ -206,7 +223,7 @@ def process_daily_report(file_path: str):
             print("  ⚠️  No valid rows in Daily file.")
 
     except Exception as e:
-        import traceback; traceback.print_exc()
+        traceback.print_exc()
         print(f"  ❌ Daily error: {e}")
 
 
@@ -302,7 +319,7 @@ def process_monthly_report(file_path: str):
             print("  ⚠️  No valid rows in Monthly file.")
 
     except Exception as e:
-        import traceback; traceback.print_exc()
+        traceback.print_exc()
         print(f"  ❌ Monthly error: {e}")
 
 
@@ -383,7 +400,7 @@ def process_last6months_report(file_path: str, clear_table: bool = False):
             print("  ⚠️  No valid rows found in this month's report.")
 
     except Exception as e:
-        import traceback; traceback.print_exc()
+        traceback.print_exc()
         print(f"  ❌ Last-months error: {e}")
 
 
@@ -397,7 +414,38 @@ async def safe_click(page, selectors: list, label: str, timeout=10_000):
             return
         except PlaywrightTimeout:
             print(f"  ⚠️  Miss [{label}]: {sel}")
+    # DEBUG: dump a screenshot right at the point of failure so you can
+    # see exactly what the page looked like when the selector search failed.
+    os.makedirs(TEMP_DIR, exist_ok=True)
+    shot = os.path.join(TEMP_DIR, f"FAIL_{label.replace(' ', '_')}.png")
+    try:
+        await page.screenshot(path=shot, full_page=True)
+        print(f"  📸 Failure screenshot saved: {shot}")
+    except Exception:
+        pass
     raise RuntimeError(f"❌ All selectors failed for [{label}]")
+
+
+async def dismiss_no_record_modal(page, timeout=3000) -> bool:
+    """
+    Detect the 'No Record Found' popup (shown when a date/report has no
+    attendance data, e.g. Sundays or empty months) and click OK to
+    dismiss it. Returns True if the modal appeared, False otherwise.
+    """
+    try:
+        modal = page.locator('text="No Record Found"')
+        await modal.wait_for(state="visible", timeout=timeout)
+        print("  ℹ️  'No Record Found' modal detected — no data for this selection.")
+        for sel in ['button:has-text("OK")', 'button:text-is("OK")', '.btn:has-text("OK")']:
+            try:
+                await page.click(sel, timeout=2000)
+                print("  ✅ Dismissed 'No Record Found' modal.")
+                break
+            except Exception:
+                continue
+        return True
+    except PlaywrightTimeout:
+        return False
 
 
 async def select_excel_and_download(page, label: str):
@@ -457,28 +505,60 @@ async def select_excel_and_download(page, label: str):
 
     os.makedirs(TEMP_DIR, exist_ok=True)
     try:
-        async with page.expect_download(timeout=30_000) as dl_info:
-            await safe_click(page,
-                [
-                    'button:text("Download Report")',
-                    'button:text-is("Download Report")',
-                    'input[type="button"][value*="Download"]',
-                    'input[type="submit"][value*="Download"]',
-                    'a:text("Download Report")',
-                    '.btn-primary:text("Download")',
-                    '#btnDownload',
-                ],
-                "Download Report button"
-            )
+        # Arm both listeners BEFORE clicking, then race them: the site
+        # either triggers a real download OR pops the "No Record Found"
+        # modal (e.g. Sundays / months with zero attendance data).
+        download_task = asyncio.create_task(page.wait_for_event("download", timeout=20_000))
+        modal_task    = asyncio.create_task(dismiss_no_record_modal(page, timeout=20_000))
 
-        dl = await dl_info.value
-        path = os.path.join(TEMP_DIR, f"{random.randint(1000,9999)}_{dl.suggested_filename}")
-        await dl.save_as(path)
-        print(f"  💾 Saved: {path}")
-        return path
+        await safe_click(page,
+            [
+                'button:text("Download Report")',
+                'button:text-is("Download Report")',
+                'input[type="button"][value*="Download"]',
+                'input[type="submit"][value*="Download"]',
+                'a:text("Download Report")',
+                '.btn-primary:text("Download")',
+                '#btnDownload',
+            ],
+            "Download Report button"
+        )
+
+        done, pending = await asyncio.wait(
+            {download_task, modal_task}, timeout=20, return_when=asyncio.FIRST_COMPLETED
+        )
+
+        # A real download arrived — this takes priority if somehow both fired.
+        if download_task in done:
+            for t in pending:
+                t.cancel()
+            try:
+                dl = download_task.result()
+                path = os.path.join(TEMP_DIR, f"{random.randint(1000,9999)}_{dl.suggested_filename}")
+                await dl.save_as(path)
+                print(f"  💾 Saved: {path}")
+                return path
+            except Exception as e:
+                print(f"  ⚠️  Download event fired but failed to resolve: {e}")
+                return None
+
+        # No real download — check if it was the "No Record Found" modal.
+        if modal_task in done:
+            for t in pending:
+                t.cancel()
+            no_data = modal_task.result()
+            if no_data:
+                print(f"  ⚠️  No data available for {label} — skipping this download, continuing script.")
+                return None
+
+        # Neither a download nor the modal showed up within the timeout.
+        for t in pending:
+            t.cancel()
+        print(f"  ❌ Neither a download nor a 'No Record Found' modal appeared for {label}.")
+        return None
 
     except Exception as e:
-        import traceback; traceback.print_exc()
+        traceback.print_exc()
         print(f"  ❌ Download failed: {e}")
         return None
 
@@ -539,9 +619,6 @@ async def select_month_inout_radio(page):
             await page.wait_for_selector(sel, timeout=4_000, state="visible")
             await page.click(sel)
             print(f"  ✅ Month IN/OUT radio selected  sel='{sel}'")
-            # Give the page a moment to redraw the Punch Date field after
-            # switching report type — this fixes cases where the date
-            # input isn't in the DOM yet right after clicking the radio.
             await page.wait_for_load_state("networkidle")
             await asyncio.sleep(0.5)
             return True
@@ -569,7 +646,7 @@ async def select_month_inout_radio(page):
 # ── Calendar-driven Punch Date picker ───────────────────────────
 async def set_punch_date(page, target_date: date):
     date_str = target_date.strftime("%d/%m/%Y")
-    target_month_year = target_date.strftime("%B %Y")  # e.g. "June 2026"
+    target_month_year = target_date.strftime("%B %Y")
     print(f"\n📅 Setting Punch Date to {date_str} (target header: '{target_month_year}') …")
 
     input_selectors = [
@@ -595,12 +672,9 @@ async def set_punch_date(page, target_date: date):
             print(f"  ⚠️  Miss punch date sel: {sel} ({e})")
 
     if not opened:
-        # Last resort: try clicking the field by its visible label text,
-        # since we saw in the recording it sits next to "Select Punch Date".
         try:
             label_el = await page.query_selector('text="Select Punch Date"')
             if label_el:
-                # The input is usually the next sibling / nearby element.
                 sibling_input = await page.evaluate_handle(
                     '''(el) => {
                         const container = el.closest("div")?.parentElement || el.parentElement;
@@ -636,7 +710,6 @@ async def set_punch_date(page, target_date: date):
 
     await asyncio.sleep(0.3)
 
-    # Try to find the visible datepicker popup and its header text.
     header_selectors = [
         '.datepicker-days .datepicker-switch',
         '.datepicker .datepicker-switch',
@@ -701,7 +774,7 @@ async def set_punch_date(page, target_date: date):
                     pass
         return None
 
-    max_clicks = 36  # safety cap (3 years)
+    max_clicks = 36
     clicks = 0
     while not matches(header) and clicks < max_clicks:
         cur = parse_header_month_year(header)
@@ -758,122 +831,139 @@ async def main():
         page    = await context.new_page()
         page.set_default_timeout(20_000)
 
-        # ── 1. Login ───────────────────────────────────────────
-        print("\n[1/5] Logging in …")
-        await page.goto(PORTAL_URL, wait_until="domcontentloaded")
-        await page.wait_for_load_state("networkidle")
-
-        await page.fill('input[placeholder="CorporateID"]', CORP_ID)
-        await page.fill('input[placeholder="User Name"]',   USERNAME)
-        await page.fill('input[placeholder="Password"]',    PASSWORD)
-
-        await safe_click(page,
-            ['button:text("Login")', 'input[type="submit"]', '#btnLogin', 'button[type="submit"]'],
-            "Login"
-        )
-        await page.wait_for_load_state("networkidle")
-        print("  ✅ Logged in.")
-        await asyncio.sleep(2)
-
-        # ── 2. Daily Report — ALWAYS runs, every execution ─────
-        print("\n[2/5] Daily Report …")
-        await nav_to_report_page(page, "Daily Report", "Daily Report")
-
         try:
-            await safe_click(page,
-                [
-                    'label:text-is("Daily In/Out")',
-                    'label:text("Daily In/Out")',
-                    'input[type="radio"][value*="In/Out"]',
-                    'input[type="radio"][value*="InOut"]',
-                ],
-                "Daily In/Out radio", timeout=5_000
-            )
-        except Exception:
-            print("  ℹ️  Daily In/Out radio not found — may already be selected.")
-
-        path = await select_excel_and_download(page, "Daily")
-        if path:
-            process_daily_report(path)
-            os.remove(path)
-        await asyncio.sleep(2)
-
-        # ── 3. Monthly Report (current month) — ALWAYS runs, every execution ──
-        print("\n[3/5] Monthly Report (current month) …")
-        await nav_to_report_page(page, "Monthly Report", "Monthly Report")
-        await select_month_inout_radio(page)
-        await asyncio.sleep(0.5)
-        path = await select_excel_and_download(page, "Monthly")
-        if path:
-            process_monthly_report(path)
-            os.remove(path)
-        await asyncio.sleep(2)
-
-        # ── 4. Previous N Months (Punch Date = day 1 of each month) ──
-        now_ist = datetime.now(IST)
-        print(f"\n🕒 Current time (IST): {now_ist.strftime('%Y-%m-%d %H:%M:%S')}")
-        if TEST_MODE:
-            print(f"  🧪 TEST_MODE=true — bypassing the {RUN_HOUR}:00 IST time check.")
-        elif now_ist.hour != RUN_HOUR:
-            print(f"  ⏰ Not the scheduled hour (target={RUN_HOUR}:00 IST). "
-                  f"Skipping the previous-months history scrape this run.")
-            print("     Set TEST_MODE=true in the environment to force it for testing.")
-            print("\n[4/5] ✅ Skipped (not RUN_HOUR).")
-            print("\n[5/5] ✅ All done.")
-            await browser.close()
-            return
-        else:
-            print(f"  ✅ It's {RUN_HOUR}:00 IST — proceeding with the history scrape.")
-
-        NUM_PREV_MONTHS = 3  # previous 3 months
-        print(f"\n[4/5] Previous {NUM_PREV_MONTHS} Months Report …")
-        today_ist = datetime.now(IST).date()
-        for i in range(1, NUM_PREV_MONTHS + 1):
-            target_month_first_day = subtract_months(today_ist, i)
-            target_label = target_month_first_day.strftime('%Y-%m')
-            print(f"\n  ── Month {i}/{NUM_PREV_MONTHS} → {target_month_first_day.strftime('%B %Y')} ──")
-
-            await nav_to_report_page(page, "Monthly Report", "Monthly Report")
-            await select_month_inout_radio(page)
-
-            date_ok = await set_punch_date(page, target_month_first_day)
-            if not date_ok:
-                print(f"  ⚠️  Could not set Punch Date for {target_label} — "
-                   f"skipping this month rather than risking wrong data.")
-                continue
-
+            # ── 1. Login ───────────────────────────────────────
+            print("\n[1/5] Logging in …")
+            await page.goto(PORTAL_URL, wait_until="domcontentloaded")
             await page.wait_for_load_state("networkidle")
-            await page.wait_for_timeout(1000)
-            await select_month_inout_radio(page)
-            await page.wait_for_timeout(500)
 
-            path = await select_excel_and_download(page, f"Month-{target_label}")
-            if path:
-                try:
-                    check_raw = read_excel_auto(path, header=None, nrows=5)
-                    check_text = " ".join(
-                        str(v) for row in check_raw.values for v in row if pd.notna(v)
-                    )
-                    found_dates = re.findall(r"\d{2}[/\-]\d{2}[/\-]\d{4}", check_text)
-                    print(f"  🔎 Sample dates found in downloaded file: {found_dates[:5]}")
-                    target_mm_yyyy = target_month_first_day.strftime("%m/%Y")
-                    if found_dates and not any(d.endswith(target_mm_yyyy) for d in found_dates):
-                        print(f"  ⚠️  WARNING: downloaded file does not appear to contain "
-                              f"{target_month_first_day.strftime('%B %Y')} dates — likely a "
-                              f"scraping/date-select issue, not an insert issue.")
-                except Exception as e:
-                    print(f"  ⚠️  Could not pre-check downloaded file contents: {e}")
+            await page.fill('input[placeholder="CorporateID"]', CORP_ID)
+            await page.fill('input[placeholder="User Name"]',   USERNAME)
+            await page.fill('input[placeholder="Password"]',    PASSWORD)
 
-                process_last6months_report(path, clear_table=(i == 1))
-                os.remove(path)
-            else:
-                print(f"  ⚠️  Skipped {target_month_first_day.strftime('%B %Y')} — download failed.")
-
+            await safe_click(page,
+                ['button:text("Login")', 'input[type="submit"]', '#btnLogin', 'button[type="submit"]'],
+                "Login"
+            )
+            await page.wait_for_load_state("networkidle")
+            print("  ✅ Logged in.")
             await asyncio.sleep(2)
 
-        # ── Done ───────────────────────────────────────────────
-        print("\n[5/5] ✅ All done.")
-        await browser.close()
+            # ── 2. Daily Report ──────────────────────────────────
+            print("\n[2/5] Daily Report …")
+            await nav_to_report_page(page, "Daily Report", "Daily Report")
+
+            try:
+                await safe_click(page,
+                    [
+                        'label:text-is("Daily In/Out")',
+                        'label:text("Daily In/Out")',
+                        'input[type="radio"][value*="In/Out"]',
+                        'input[type="radio"][value*="InOut"]',
+                    ],
+                    "Daily In/Out radio", timeout=5_000
+                )
+            except Exception:
+                print("  ℹ️  Daily In/Out radio not found — may already be selected.")
+
+            path = await select_excel_and_download(page, "Daily")
+            if path:
+                process_daily_report(path)
+                os.remove(path)
+            await asyncio.sleep(2)
+
+            # ── 3. Monthly Report (current month) ────────────────
+            print("\n[3/5] Monthly Report (current month) …")
+            await nav_to_report_page(page, "Monthly Report", "Monthly Report")
+            await select_month_inout_radio(page)
+            await asyncio.sleep(0.5)
+            path = await select_excel_and_download(page, "Monthly")
+            if path:
+                process_monthly_report(path)
+                os.remove(path)
+            await asyncio.sleep(2)
+
+            # ── 4. Previous N Months ──────────────────────────────
+            now_ist = datetime.now(IST)
+            print(f"\n🕒 Current time (IST): {now_ist.strftime('%Y-%m-%d %H:%M:%S')}")
+            if TEST_MODE:
+                print(f"  🧪 TEST_MODE=true — bypassing the {RUN_HOUR}:00 IST time check.")
+            elif now_ist.hour != RUN_HOUR:
+                print(f"  ⏰ Not the scheduled hour (target={RUN_HOUR}:00 IST). Skipping history scrape.")
+                print("\n[4/5] ✅ Skipped (not RUN_HOUR).")
+                print("\n[5/5] ✅ All done.")
+                await browser.close()
+                return
+            else:
+                print(f"  ✅ It's {RUN_HOUR}:00 IST — proceeding with the history scrape.")
+
+            NUM_PREV_MONTHS = 3
+            print(f"\n[4/5] Previous {NUM_PREV_MONTHS} Months Report …")
+            today_ist = datetime.now(IST).date()
+            for i in range(1, NUM_PREV_MONTHS + 1):
+                target_month_first_day = subtract_months(today_ist, i)
+                target_label = target_month_first_day.strftime('%Y-%m')
+                print(f"\n  ── Month {i}/{NUM_PREV_MONTHS} → {target_month_first_day.strftime('%B %Y')} ──")
+
+                await nav_to_report_page(page, "Monthly Report", "Monthly Report")
+                await select_month_inout_radio(page)
+
+                date_ok = await set_punch_date(page, target_month_first_day)
+                if not date_ok:
+                    print(f"  ⚠️  Could not set Punch Date for {target_label} — skipping.")
+                    continue
+
+                await page.wait_for_load_state("networkidle")
+                await page.wait_for_timeout(1000)
+                await select_month_inout_radio(page)
+                await page.wait_for_timeout(500)
+
+                path = await select_excel_and_download(page, f"Month-{target_label}")
+                if path:
+                    try:
+                        check_raw = read_excel_auto(path, header=None, nrows=5)
+                        check_text = " ".join(
+                            str(v) for row in check_raw.values for v in row if pd.notna(v)
+                        )
+                        found_dates = re.findall(r"\d{2}[/\-]\d{2}[/\-]\d{4}", check_text)
+                        print(f"  🔎 Sample dates found in downloaded file: {found_dates[:5]}")
+                        target_mm_yyyy = target_month_first_day.strftime("%m/%Y")
+                        if found_dates and not any(d.endswith(target_mm_yyyy) for d in found_dates):
+                            print(f"  ⚠️  WARNING: downloaded file does not appear to contain "
+                                  f"{target_month_first_day.strftime('%B %Y')} dates.")
+                    except Exception as e:
+                        print(f"  ⚠️  Could not pre-check downloaded file contents: {e}")
+
+                    process_last6months_report(path, clear_table=(i == 1))
+                    os.remove(path)
+                else:
+                    print(f"  ⚠️  Skipped {target_month_first_day.strftime('%B %Y')} — download failed.")
+
+                await asyncio.sleep(2)
+
+            print("\n[5/5] ✅ All done.")
+
+        except Exception:
+            # Full traceback + a screenshot of exactly what the browser
+            # looked like when it died. Upload TEMP_DIR as a workflow
+            # artifact (see workflow YAML) to inspect CRASH_final_state.png
+            # after a failed run.
+            print("\n" + "=" * 60)
+            print("  ❌ SCRIPT CRASHED — FULL TRACEBACK BELOW")
+            print("=" * 60)
+            traceback.print_exc()
+            os.makedirs(TEMP_DIR, exist_ok=True)
+            crash_shot = os.path.join(TEMP_DIR, "CRASH_final_state.png")
+            try:
+                await page.screenshot(path=crash_shot, full_page=True)
+                print(f"\n  📸 Crash screenshot saved: {crash_shot}")
+            except Exception:
+                pass
+            await browser.close()
+            raise  # re-raise so the GitHub Actions job is correctly marked as failed
+
+        else:
+            await browser.close()
 
 
 if __name__ == "__main__":
