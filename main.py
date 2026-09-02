@@ -5,7 +5,7 @@ import random
 import sys
 import traceback
 import pandas as pd
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -118,6 +118,19 @@ def to_time_or_none(val):
     return None
 
 
+def subtract_checkin_minutes(value: str, minutes: int = 7) -> str:
+    if value == "00:00:00":
+        return value
+    try:
+        parsed = datetime.strptime(value, "%H:%M:%S")
+    except (TypeError, ValueError):
+        return value
+    adjusted = parsed - timedelta(minutes=minutes)
+    if adjusted.date() < parsed.date():
+        return "00:00:00"
+    return adjusted.strftime("%H:%M:%S")
+
+
 def to_date(val) -> str | None:
     try:
         m = re.search(r"(\d{2})[/\-](\d{2})[/\-](\d{4})", str(val).strip())
@@ -216,6 +229,8 @@ def process_daily_report(file_path: str):
             print(f"    {empid}  {name}  in={checkin}  out={checkout}  wot={work_ot}  punches={punches}")
 
         if records:
+            for record in records:
+                record["checkin"] = subtract_checkin_minutes(record["checkin"])
             print(f"  ↑ Inserting {len(records)} rows → emp_attendance …")
             supabase.table("emp_attendance").insert(records).execute()
             print("  ✅ emp_attendance done.")
@@ -311,6 +326,8 @@ def process_monthly_report(file_path: str):
             rec["id"] = i + 1
 
         if all_records:
+            for record in all_records:
+                record["checkin"] = subtract_checkin_minutes(record["checkin"])
             print(f"\n  ↑ Inserting {len(all_records)} rows → emp_monthly …")
             for i in range(0, len(all_records), 100):
                 supabase.table("emp_monthly").insert(all_records[i:i+100]).execute()
@@ -390,6 +407,8 @@ def process_last6months_report(file_path: str, clear_table: bool = False):
             print(f"  → {rows_added} rows collected for {name}")
 
         if all_records:
+            for record in all_records:
+                record["checkin"] = subtract_checkin_minutes(record["checkin"])
             print(f"\n  ↑ Upserting {len(all_records)} rows → emp_last6months (on empid+date) …")
             for i in range(0, len(all_records), 100):
                 supabase.table("emp_last6months").upsert(
