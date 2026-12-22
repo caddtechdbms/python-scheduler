@@ -15,7 +15,7 @@ from supabase import create_client, Client
 # ──────────────────────────────────────────────────────────────
 # CONFIGURATION
 # ──────────────────────────────────────────────────────────────
-PORTAL_URL = "https://www.etimeoffice.com/Login/loginCheck"
+PORTAL_URL = "https://www.teamoffice.in/login"
 
 # ── Fail loudly and clearly if any required env var is missing,
 #    instead of a bare KeyError traceback ──
@@ -423,7 +423,16 @@ def process_last6months_report(file_path: str, clear_table: bool = False):
         print(f"  ❌ Last-months error: {e}")
 
 
-# ── Playwright helpers ────────────────────────────────────────
+# ── Playwright helpers (updated for www.teamoffice.in) ────────
+BASE_URL = "https://www.teamoffice.in"
+DAILY_REPORT_PATH = "/DailyReport/Details"
+MONTHLY_REPORT_PATH = "/MonthlyReport/Details"
+DAILY_INOUT_RADIO = 'input#daily_inout_radio'
+MONTH_INOUT_RADIO = 'input#month_inout_radio'
+EXCEL_FORMAT_RADIO = 'input[name="formate"][value="EXCEL"]'
+DOWNLOAD_BTN_SELECTOR = 'button.rpt-download'
+
+
 async def safe_click(page, selectors: list, label: str, timeout=10_000):
     for sel in selectors:
         try:
@@ -433,8 +442,6 @@ async def safe_click(page, selectors: list, label: str, timeout=10_000):
             return
         except PlaywrightTimeout:
             print(f"  ⚠️  Miss [{label}]: {sel}")
-    # DEBUG: dump a screenshot right at the point of failure so you can
-    # see exactly what the page looked like when the selector search failed.
     os.makedirs(TEMP_DIR, exist_ok=True)
     shot = os.path.join(TEMP_DIR, f"FAIL_{label.replace(' ', '_')}.png")
     try:
@@ -445,154 +452,160 @@ async def safe_click(page, selectors: list, label: str, timeout=10_000):
     raise RuntimeError(f"❌ All selectors failed for [{label}]")
 
 
-async def dismiss_no_record_modal(page, timeout=3000) -> bool:
+async def dismiss_swal_modal(page, label: str = "alert", timeout: int = 3_000) -> str | None:
     """
-    Detect the 'No Record Found' popup (shown when a date/report has no
-    attendance data, e.g. Sundays or empty months) and click OK to
-    dismiss it. Returns True if the modal appeared, False otherwise.
+    Detect a SweetAlert v1 modal (.swal-modal) or legacy 'No Record Found' popup,
+    log its message, click OK, and return the message text. Returns None if no
+    modal appeared before timeout.
     """
     try:
-        modal = page.locator('text="No Record Found"')
-        await modal.wait_for(state="visible", timeout=timeout)
-        print("  ℹ️  'No Record Found' modal detected — no data for this selection.")
-        for sel in ['button:has-text("OK")', 'button:text-is("OK")', '.btn:has-text("OK")']:
+        modal = page.locator('.swal-modal').first
+        legacy = page.locator('text="No Record Found"').first
+        # Wait for either selector using Playwright union locator
+        union_loc = page.locator('.swal-modal').or_(page.get_by_text("No Record Found", exact=False)).first
+        await union_loc.wait_for(state="visible", timeout=timeout)
+
+        msg = ""
+        try:
+            if await modal.is_visible():
+                title_el = modal.locator('.swal-title').first
+                text_el = modal.locator('.swal-text').first
+                parts = []
+                if await title_el.count() and await title_el.is_visible():
+                    parts.append((await title_el.inner_text()).strip())
+                if await text_el.count() and await text_el.is_visible():
+                    parts.append((await text_el.inner_text()).strip())
+                msg = " — ".join(p for p in parts if p)
+            elif await legacy.is_visible():
+                msg = "No Record Found"
+        except Exception:
+            msg = "Modal detected"
+
+        if not msg:
+            msg = "Modal detected"
+        print(f"  ℹ️  [{label}] modal detected: {msg}")
+
+        for sel in [
+            '.swal-modal .swal-button--confirm',
+            '.swal-button--confirm',
+            'button:text-is("OK")',
+            'button:has-text("OK")',
+            '.btn:has-text("OK")',
+        ]:
             try:
-                await page.click(sel, timeout=2000)
-                print("  ✅ Dismissed 'No Record Found' modal.")
-                break
+                btn = page.locator(sel).first
+                if await btn.count() and await btn.is_visible():
+                    await btn.click(timeout=2_000)
+                    print(f"  ✅ Dismissed [{label}] modal via '{sel}'.")
+                    break
             except Exception:
                 continue
-        return True
+
+        # Give SweetAlert fade-out animation a moment to finish
+        try:
+            await union_loc.wait_for(state="hidden", timeout=3_000)
+        except Exception:
+            await asyncio.sleep(0.3)
+        return msg
     except PlaywrightTimeout:
+        return None
+
+
+async def dismiss_post_login_popups(page):
+    """Dismiss optional post-login SweetAlert popups (e.g. 'Change your password')."""
+    for attempt in range(2):
+        msg = await dismiss_swal_modal(page, label=f"post-login popup #{attempt + 1}", timeout=3_000 if attempt == 0 else 1_000)
+        if not msg:
+            if attempt == 0:
+                print("  ℹ️  No post-login popup detected.")
+            break
+
+
+async def select_radio(page, input_selector: str, label: str, timeout: int = 10_000) -> bool:
+    """
+    Click a custom-styled .c-radio via its wrapping <label> and verify the
+    underlying <input> is checked. Falls back to forcing a click on the input.
+    """
+    inp = page.locator(input_selector).first
+    try:
+        await inp.wait_for(state="attached", timeout=timeout)
+    except PlaywrightTimeout:
+        print(f"  ⚠️  Radio input not found for [{label}]: {input_selector}")
         return False
 
-
-async def select_excel_and_download(page, label: str):
-    print(f"\n📥 Selecting Excel & downloading {label} report …")
-
-    excel_radio_selectors = [
-        'label:text-is("Excel")',
-        'label:text("Excel")',
-        'input[type="radio"][value*="Excel"]',
-        'input[type="radio"][value*="excel"]',
-        'label:has(input[type="radio"]):text("Excel")',
-    ]
-
-    excel_selected = False
-    for sel in excel_radio_selectors:
-        try:
-            await page.wait_for_selector(sel, timeout=5_000, state="visible")
-            await page.click(sel)
-            print(f"  ✅ Excel radio clicked  sel='{sel}'")
-            excel_selected = True
-            break
-        except PlaywrightTimeout:
-            print(f"  ⚠️  Excel radio miss: {sel}")
-
-    if not excel_selected:
-        print("  ℹ️  Trying positional fallback — clicking 2nd radio button …")
-        try:
-            radios = await page.query_selector_all('input[type="radio"]')
-            print(f"     Found {len(radios)} radio buttons on page")
-            clicked = False
-            for radio in radios:
-                parent_text = await page.evaluate(
-                    '(el) => el.closest("label, span, div")?.innerText || ""', radio
-                )
-                if "excel" in parent_text.lower():
-                    await radio.click()
-                    print(f"     ✅ Clicked Excel radio via text scan (parent='{parent_text.strip()}')")
-                    clicked = True
-                    break
-
-            if not clicked:
-                for radio in radios:
-                    is_checked = await radio.is_checked()
-                    radio_value = await radio.get_attribute("value") or ""
-                    if not is_checked and radio_value.lower() != "pdf":
-                        await radio.click()
-                        print(f"     ✅ Clicked unchecked radio (value='{radio_value}')")
-                        clicked = True
-                        break
-
-            if not clicked:
-                print("  ⚠️  Could not identify Excel radio — proceeding anyway.")
-        except Exception as e:
-            print(f"  ⚠️  Positional fallback error: {e}")
-
-    await asyncio.sleep(0.5)
-
-    os.makedirs(TEMP_DIR, exist_ok=True)
     try:
-        # Arm both listeners BEFORE clicking, then race them: the site
-        # either triggers a real download OR pops the "No Record Found"
-        # modal (e.g. Sundays / months with zero attendance data).
-        download_task = asyncio.create_task(page.wait_for_event("download", timeout=20_000))
-        modal_task    = asyncio.create_task(dismiss_no_record_modal(page, timeout=20_000))
+        if await inp.is_checked():
+            print(f"  ✅ [{label}] already selected ({input_selector})")
+            return True
+    except Exception:
+        pass
 
-        await safe_click(page,
-            [
-                'button:text("Download Report")',
-                'button:text-is("Download Report")',
-                'input[type="button"][value*="Download"]',
-                'input[type="submit"][value*="Download"]',
-                'a:text("Download Report")',
-                '.btn-primary:text("Download")',
-                '#btnDownload',
-            ],
-            "Download Report button"
-        )
-
-        done, pending = await asyncio.wait(
-            {download_task, modal_task}, timeout=20, return_when=asyncio.FIRST_COMPLETED
-        )
-
-        # A real download arrived — this takes priority if somehow both fired.
-        if download_task in done:
-            for t in pending:
-                t.cancel()
-            try:
-                dl = download_task.result()
-                path = os.path.join(TEMP_DIR, f"{random.randint(1000,9999)}_{dl.suggested_filename}")
-                await dl.save_as(path)
-                print(f"  💾 Saved: {path}")
-                return path
-            except Exception as e:
-                print(f"  ⚠️  Download event fired but failed to resolve: {e}")
-                return None
-
-        # No real download — check if it was the "No Record Found" modal.
-        if modal_task in done:
-            for t in pending:
-                t.cancel()
-            no_data = modal_task.result()
-            if no_data:
-                print(f"  ⚠️  No data available for {label} — skipping this download, continuing script.")
-                return None
-
-        # Neither a download nor the modal showed up within the timeout.
-        for t in pending:
-            t.cancel()
-        print(f"  ❌ Neither a download nor a 'No Record Found' modal appeared for {label}.")
-        return None
-
+    label_loc = page.locator(f"label.c-radio:has({input_selector})").first
+    try:
+        await label_loc.wait_for(state="visible", timeout=timeout)
+        await label_loc.scroll_into_view_if_needed()
+        await label_loc.click()
+        await asyncio.sleep(0.2)
+        if await inp.is_checked():
+            print(f"  ✅ Selected [{label}] via label ({input_selector})")
+            return True
     except Exception as e:
-        traceback.print_exc()
-        print(f"  ❌ Download failed: {e}")
-        return None
+        print(f"  ⚠️  Label click miss for [{label}]: {e}")
+
+    try:
+        await inp.click(force=True)
+        await asyncio.sleep(0.2)
+        if await inp.is_checked():
+            print(f"  ✅ Selected [{label}] via force click ({input_selector})")
+            return True
+    except Exception as e:
+        print(f"  ⚠️  Force click failed for [{label}]: {e}")
+
+    print(f"  ❌ Could not verify [{label}] is selected.")
+    return False
+
+
+async def wait_for_employee_list_ready(page, timeout: int = 20_000) -> int:
+    """
+    Wait for the async allEmpList() AJAX call (/ReportFilter/GetEmpList) to finish
+    populating #show_emp_lbl > 0. The portal blocks downloads when Selected Emp is 0.
+    """
+    try:
+        await page.wait_for_function(
+            """() => {
+                const el = document.getElementById('show_emp_lbl');
+                if (!el) return false;
+                const n = parseInt((el.textContent || '').trim(), 10);
+                return !Number.isNaN(n) && n > 0;
+            }""",
+            timeout=timeout,
+        )
+        txt = (await page.locator("#show_emp_lbl").first.inner_text()).strip()
+        count = int(txt) if txt.isdigit() else 0
+        print(f"  ✅ Employee list loaded (Selected Emp: {count})")
+        return count
+    except PlaywrightTimeout:
+        print("  ⚠️  Timed out waiting for #show_emp_lbl > 0.")
+        return 0
 
 
 async def ensure_report_menu_open(page):
+    daily_link = page.locator(f'a[href="{DAILY_REPORT_PATH}"]').first
     try:
-        await page.wait_for_selector('a:has-text("Daily Report")', timeout=3_000, state="visible")
-        print("  ℹ️  Report menu already expanded.")
-        return
-    except PlaywrightTimeout:
+        if await daily_link.is_visible():
+            print("  ℹ️  Report menu already expanded.")
+            return
+    except Exception:
         pass
 
     print("  ℹ️  Expanding Report menu …")
+    toggle_selectors = [
+        'a[href="#Reports"]',
+        'li:has-text("Report") > a[data-toggle="collapse"]',
+        'a:has-text("Report")',
+    ]
     expanded = False
-    for sel in ['li:has-text("Report") > a', 'a:has-text("Report")', 'span:has-text("Report")']:
+    for sel in toggle_selectors:
         try:
             await page.wait_for_selector(sel, timeout=5_000, state="visible")
             await page.click(sel)
@@ -600,246 +613,256 @@ async def ensure_report_menu_open(page):
             expanded = True
             break
         except PlaywrightTimeout:
-            pass
+            continue
 
     if not expanded:
         raise RuntimeError("❌ Could not find Report menu toggle in sidebar")
 
-    await page.wait_for_selector('a:has-text("Daily Report")', timeout=8_000, state="visible")
+    await daily_link.wait_for(state="visible", timeout=8_000)
     print("  ✅ Report menu is open.")
 
 
-async def nav_to_report_page(page, link_text: str, label: str):
+async def nav_to_report_page(page, href: str, ready_radio_selector: str, label: str):
     await ensure_report_menu_open(page)
     await asyncio.sleep(0.3)
 
-    sel = f'a:has-text("{link_text}")'
+    link = page.locator(f'a[href="{href}"]').first
     try:
-        await page.wait_for_selector(sel, timeout=8_000, state="visible")
-        await page.click(sel)
-        print(f"  ✅ Navigated to [{label}]")
-        await page.wait_for_load_state("networkidle")
+        await link.wait_for(state="visible", timeout=8_000)
+        await link.click()
+        print(f"  ✅ Clicked [{label}] ({href})")
     except PlaywrightTimeout:
-        raise RuntimeError(f"❌ Could not find link for [{label}] using selector: {sel}")
+        print(f"  ⚠️  Sidebar link miss for [{label}], navigating directly to {BASE_URL}{href}")
+        await page.goto(f"{BASE_URL}{href}", wait_until="domcontentloaded")
 
-
-async def select_month_inout_radio(page):
-    print("  Selecting Month IN/OUT Report radio …")
-    for sel in [
-        'label:has-text("Month IN/OUT")',
-        'label:has-text("Monthly IN/OUT")',
-        'label:has-text("Month In/Out")',
-        'input[type="radio"][value*="IN/OUT"]',
-        'input[type="radio"][value*="InOut"]',
-        'input[type="radio"][value*="In/Out"]',
-        'input[type="radio"][value*="Month IN"]',
-    ]:
-        try:
-            await page.wait_for_selector(sel, timeout=4_000, state="visible")
-            await page.click(sel)
-            print(f"  ✅ Month IN/OUT radio selected  sel='{sel}'")
-            await page.wait_for_load_state("networkidle")
-            await asyncio.sleep(0.5)
-            return True
-        except PlaywrightTimeout:
-            print(f"  ⚠️  Miss: {sel}")
-
-    print("  ℹ️  Trying text-scan fallback for Month IN/OUT …")
-    radios = await page.query_selector_all('input[type="radio"]')
-    print(f"     Found {len(radios)} radios on page")
-    for radio in radios:
-        parent_text = await page.evaluate(
-            '(el) => el.closest("label, span, div, td, li")?.innerText || ""', radio
+    # Wait for to-silent-nav.js AJAX swap to finish rendering the target page
+    try:
+        await page.wait_for_function(
+            """(expectedPath) => location.pathname.toLowerCase().startsWith(expectedPath.toLowerCase())""",
+            arg=href,
+            timeout=15_000,
         )
-        if re.search(r"in.?out", parent_text, re.IGNORECASE):
-            await radio.click()
-            print(f"     ✅ Clicked IN/OUT radio via text scan: '{parent_text.strip()[:60]}'")
-            await page.wait_for_load_state("networkidle")
-            await asyncio.sleep(0.5)
-            return True
+    except PlaywrightTimeout:
+        print(f"  ⚠️  URL did not update to {href} within 15s (current: {page.url})")
 
-    print("  ⚠️  Could not find Month IN/OUT radio — downloading whatever is selected.")
-    return False
+    await page.wait_for_selector(ready_radio_selector, state="attached", timeout=15_000)
+    await page.wait_for_load_state("networkidle")
+    await asyncio.sleep(0.4)
+    await wait_for_employee_list_ready(page, timeout=20_000)
+    print(f"  ✅ Ready on [{label}]")
 
 
-# ── Calendar-driven Punch Date picker ───────────────────────────
-async def set_punch_date(page, target_date: date):
-    date_str = target_date.strftime("%d/%m/%Y")
+async def select_excel_and_download(page, label: str):
+    print(f"\n📥 Selecting Excel & downloading {label} report …")
+
+    # Both PDF and Excel share the duplicate id="daily_GPS_pending_in_radio" on the
+    # new portal, so always target by name="formate" and value="EXCEL".
+    excel_ok = await select_radio(page, EXCEL_FORMAT_RADIO, f"{label} Excel format", timeout=10_000)
+    if not excel_ok:
+        raise RuntimeError(f"❌ Could not select Excel format radio for [{label}]")
+
+    await asyncio.sleep(0.4)
+    os.makedirs(TEMP_DIR, exist_ok=True)
+
+    # Arm download and SweetAlert listeners BEFORE clicking Download Report,
+    # then race them inside try/finally so pending tasks are always cancelled.
+    download_task = asyncio.create_task(page.wait_for_event("download", timeout=25_000))
+    modal_task = asyncio.create_task(dismiss_swal_modal(page, label=f"{label} download", timeout=25_000))
+    try:
+        await safe_click(
+            page,
+            [
+                DOWNLOAD_BTN_SELECTOR,
+                'button#add_btn',
+                'button:has-text("Download Report")',
+                'button:text-is("Download Report")',
+            ],
+            "Download Report button",
+            timeout=10_000,
+        )
+
+        done, pending = await asyncio.wait(
+            {download_task, modal_task},
+            timeout=25,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        if download_task in done:
+            try:
+                dl = download_task.result()
+                path = os.path.join(TEMP_DIR, f"{random.randint(1000, 9999)}_{dl.suggested_filename}")
+                await dl.save_as(path)
+                print(f"  💾 Saved: {path}")
+                return path
+            except Exception as e:
+                print(f"  ⚠️  Download event fired but failed to resolve: {e}")
+                return None
+
+        if modal_task in done:
+            msg = modal_task.result()
+            if msg:
+                print(f"  ⚠️  Server modal returned for {label}: '{msg}' — skipping this download.")
+                return None
+
+        print(f"  ❌ Neither a download nor an alert modal appeared for {label}.")
+        return None
+    except Exception as e:
+        traceback.print_exc()
+        print(f"  ❌ Download failed: {e}")
+        return None
+    finally:
+        for t in (download_task, modal_task):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(download_task, modal_task, return_exceptions=True)
+
+
+# ── Calendar-driven Punch Month picker (Monthly Report) ─────────
+async def set_punch_month(page, target_date: date) -> bool:
+    """
+    Open #processFromDate ('Select Punch Month') on /MonthlyReport/Details,
+    navigate the Bootstrap datepicker to target_date's month/year, select it
+    (handles both .datepicker-days and .datepicker-months views), and verify
+    the input value reflects '%B %Y'.
+    """
     target_month_year = target_date.strftime("%B %Y")
-    print(f"\n📅 Setting Punch Date to {date_str} (target header: '{target_month_year}') …")
+    target_month_abbr = target_date.strftime("%b")
+    print(f"\n📅 Setting Punch Month to '{target_month_year}' …")
 
-    input_selectors = [
-        "#processFromDate",
-        'input[id="processFromDate"]',
-        'input[name="processFromDate"]',
-        ".processFromDate input",
-        ".processFromDate .form-control",
-        ".processFromDate .input-group-addon",
-        ".processFromDate .fa-calendar-alt",
-    ]
+    date_input = page.locator("#processFromDate").first
+    await date_input.wait_for(state="visible", timeout=10_000)
+
+    current_val = (await date_input.input_value()).strip()
+    print(f"  ℹ️  Current #processFromDate value: '{current_val}'")
+    if current_val.lower() == target_month_year.lower():
+        print(f"  ✅ Punch Month already set to '{target_month_year}'.")
+        return True
 
     opened = False
-    for sel in input_selectors:
+    for sel in [
+        "#processFromDate",
+        ".processFromDate .input-group-addon",
+        ".processFromDate .fa-calendar-alt",
+        ".processFromDate input",
+    ]:
         try:
-            locator = page.locator(sel).first
-            await locator.wait_for(state="visible", timeout=5000)
-            await locator.click(force=True)
-            opened = True
-            print(f"  ✅ Clicked Punch Date field to open calendar  sel='{sel}'")
-            break
+            loc = page.locator(sel).first
+            await loc.wait_for(state="visible", timeout=4_000)
+            await loc.click()
+            await asyncio.sleep(0.3)
+            if await page.locator(".datepicker:visible").count() > 0:
+                opened = True
+                print(f"  ✅ Opened calendar popup via '{sel}'")
+                break
         except Exception as e:
-            print(f"  ⚠️  Miss punch date sel: {sel} ({e})")
+            print(f"  ⚠️  Calendar open miss via '{sel}': {e}")
 
     if not opened:
+        os.makedirs(TEMP_DIR, exist_ok=True)
+        debug_path = os.path.join(TEMP_DIR, f"punch_month_debug_{target_date.strftime('%Y%m')}.png")
         try:
-            label_el = await page.query_selector('text="Select Punch Date"')
-            if label_el:
-                sibling_input = await page.evaluate_handle(
-                    '''(el) => {
-                        const container = el.closest("div")?.parentElement || el.parentElement;
-                        return container ? container.querySelector("input") : null;
-                    }''', label_el
-                )
-                if sibling_input:
-                    await sibling_input.as_element().click()
-                    opened = True
-                    print("  ✅ Clicked Punch Date field via label-proximity fallback")
-        except Exception as e:
-            print(f"  ⚠️  Label-proximity fallback failed: {e}")
-
-    if not opened:
-        print("  ❌ Could not locate/open the Punch Date field. Dumping all inputs for inspection…")
-        try:
-            inputs = await page.query_selector_all('input')
-            for inp in inputs:
-                attrs = await page.evaluate(
-                    '''(el) => ({
-                        id: el.id, name: el.name, placeholder: el.placeholder,
-                        class: el.className, type: el.type, value: el.value
-                    })''', inp
-                )
-                print("    input:", attrs)
-            os.makedirs(TEMP_DIR, exist_ok=True)
-            debug_path = os.path.join(TEMP_DIR, f"punch_date_debug_{target_date.strftime('%Y%m')}.png")
             await page.screenshot(path=debug_path, full_page=True)
             print(f"  📸 Debug screenshot saved: {debug_path}")
-        except Exception as e:
-            print(f"  ⚠️  Debug dump failed: {e}")
-        return False
-
-    await asyncio.sleep(0.3)
-
-    header_selectors = [
-        '.datepicker-days .datepicker-switch',
-        '.datepicker .datepicker-switch',
-        '.ui-datepicker-title',
-        '.datepicker-title',
-    ]
-    prev_selectors = [
-        '.datepicker-days th.prev',
-        '.datepicker th.prev',
-        '.ui-datepicker-prev',
-        '.datepicker .prev',
-        'th:has-text("«")',
-    ]
-    next_selectors = [
-        '.datepicker-days th.next',
-        '.datepicker th.next',
-        '.ui-datepicker-next',
-        '.datepicker .next',
-        'th:has-text("»")',
-    ]
-
-    async def read_header():
-        for hsel in header_selectors:
-            try:
-                el = await page.query_selector(hsel)
-                if el:
-                    txt = (await el.inner_text()).strip()
-                    if txt:
-                        return txt
-            except Exception:
-                continue
-        return None
-
-    async def click_first_match(selectors):
-        for s in selectors:
-            try:
-                el = await page.query_selector(s)
-                if el and await el.is_visible():
-                    await el.click()
-                    return True
-            except Exception:
-                continue
-        return False
-
-    header = await read_header()
-    if header is None:
-        print("  ❌ Could not find calendar popup header — cannot navigate months.")
-        return False
-    print(f"  ℹ️  Calendar currently showing: '{header}'")
-
-    def matches(hdr: str) -> bool:
-        return (target_date.strftime("%b") in hdr and str(target_date.year) in hdr) or target_month_year in hdr
-
-    def parse_header_month_year(hdr: str):
-        try:
-            return datetime.strptime(hdr.strip(), "%B %Y")
-        except Exception:
-            for fmt in ("%b %Y",):
-                try:
-                    return datetime.strptime(hdr.strip(), fmt)
-                except Exception:
-                    pass
-        return None
-
-    max_clicks = 36
-    clicks = 0
-    while not matches(header) and clicks < max_clicks:
-        cur = parse_header_month_year(header)
-        go_prev = True
-        if cur:
-            go_prev = date(cur.year, cur.month, 1) > date(target_date.year, target_date.month, 1)
-        clicked = await click_first_match(prev_selectors if go_prev else next_selectors)
-        if not clicked:
-            print("  ❌ Could not find prev/next arrow on calendar popup.")
-            return False
-        await asyncio.sleep(0.15)
-        header = await read_header()
-        if header is None:
-            print("  ❌ Lost track of calendar header while navigating.")
-            return False
-        clicks += 1
-
-    if not matches(header):
-        print(f"  ❌ Could not navigate calendar to {target_month_year} after {clicks} clicks.")
-        return False
-
-    print(f"  ✅ Calendar now showing target month: '{header}'")
-
-    day_selectors = [
-        'td.day:not(.old):not(.new):text-is("1")',
-        'td:not(.old):not(.new):text-is("1")',
-        '.ui-datepicker-calendar a:text-is("1")',
-    ]
-    day_clicked = await click_first_match(day_selectors)
-    if not day_clicked:
-        print("  ❌ Could not click day '1' in the target month.")
-        return False
-
-    print(f"  ✅ Selected {date_str} via calendar UI")
-    await asyncio.sleep(0.3)
-
-    for sel in ['button:has-text("Go")', 'button:has-text("Search")',
-                'input[value*="Go"]', '#btnGo', '#btnSearch']:
-        try:
-            await page.click(sel, timeout=2_000)
-            print(f"  ✅ Clicked search/go button  sel='{sel}'")
-            break
         except Exception:
             pass
+        print("  ❌ Could not open the Punch Month datepicker.")
+        return False
 
-    return True
+    days_panel = page.locator(".datepicker-days:visible").first
+    months_panel = page.locator(".datepicker-months:visible").first
+
+    # Case 1: Month-only picker (.datepicker-months)
+    if await months_panel.count() > 0 and await days_panel.count() == 0:
+        print("  ℹ️  Detected month-grid datepicker (.datepicker-months).")
+        switch_el = months_panel.locator(".datepicker-switch").first
+        for _ in range(10):
+            hdr_year_txt = (await switch_el.inner_text()).strip()
+            if hdr_year_txt == str(target_date.year):
+                break
+            try:
+                cur_year = int(hdr_year_txt)
+            except ValueError:
+                print(f"  ❌ Unexpected year header: '{hdr_year_txt}'")
+                return False
+            arrow = "th.prev" if cur_year > target_date.year else "th.next"
+            await months_panel.locator(arrow).first.click()
+            await asyncio.sleep(0.15)
+        else:
+            print(f"  ❌ Could not navigate year to {target_date.year}.")
+            return False
+
+        month_cell = months_panel.locator(f'span.month:text-is("{target_month_abbr}")').first
+        await month_cell.click()
+        await asyncio.sleep(0.3)
+
+    # Case 2: Standard days picker (.datepicker-days), as shown on teamoffice.in
+    else:
+        switch_sel = ".datepicker-days:visible .datepicker-switch"
+        prev_sel = ".datepicker-days:visible th.prev"
+        next_sel = ".datepicker-days:visible th.next"
+
+        def parse_header_month_year(hdr: str):
+            for fmt in ("%B %Y", "%b %Y"):
+                try:
+                    return datetime.strptime(hdr.strip(), fmt)
+                except ValueError:
+                    continue
+            return None
+
+        def matches(hdr: str) -> bool:
+            return (
+                target_month_abbr.lower() in hdr.lower() and str(target_date.year) in hdr
+            ) or target_month_year.lower() in hdr.lower()
+
+        header = (await page.locator(switch_sel).first.inner_text()).strip()
+        print(f"  ℹ️  Calendar currently showing: '{header}'")
+
+        clicks = 0
+        max_clicks = 36
+        while not matches(header) and clicks < max_clicks:
+            cur = parse_header_month_year(header)
+            go_prev = True
+            if cur:
+                go_prev = date(cur.year, cur.month, 1) > date(target_date.year, target_date.month, 1)
+            arrow_loc = page.locator(prev_sel if go_prev else next_sel).first
+            if not await arrow_loc.count() or not await arrow_loc.is_visible():
+                print("  ❌ Could not find prev/next arrow on calendar popup.")
+                return False
+            await arrow_loc.click()
+            await asyncio.sleep(0.15)
+            header = (await page.locator(switch_sel).first.inner_text()).strip()
+            clicks += 1
+
+        if not matches(header):
+            print(f"  ❌ Could not navigate calendar to '{target_month_year}' after {clicks} clicks.")
+            return False
+
+        print(f"  ✅ Calendar now showing target month: '{header}'")
+        day_one = page.locator('.datepicker-days:visible td.day:not(.old):not(.new):text-is("1")').first
+        if not await day_one.count() or not await day_one.is_visible():
+            print("  ❌ Could not find day '1' in the target month.")
+            return False
+        await day_one.click()
+        await asyncio.sleep(0.3)
+
+    # Ensure popup is closed so it cannot intercept subsequent clicks
+    try:
+        if await page.locator(".datepicker:visible").count() > 0:
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(0.2)
+    except Exception:
+        pass
+
+    final_val = (await date_input.input_value()).strip()
+    print(f"  🔎 Verified #processFromDate value: '{final_val}'")
+    if target_month_year.lower() in final_val.lower() or (
+        target_month_abbr.lower() in final_val.lower() and str(target_date.year) in final_val
+    ):
+        print(f"  ✅ Punch Month confirmed: '{final_val}'")
+        return True
+
+    print(f"  ❌ Expected '{target_month_year}', but #processFromDate is '{final_val}'.")
+    return False
 
 
 # ── Main ──────────────────────────────────────────────────────
@@ -856,51 +879,56 @@ async def main():
             await page.goto(PORTAL_URL, wait_until="domcontentloaded")
             await page.wait_for_load_state("networkidle")
 
-            await page.fill('input[placeholder="CorporateID"]', CORP_ID)
-            await page.fill('input[placeholder="User Name"]',   USERNAME)
-            await page.fill('input[placeholder="Password"]',    PASSWORD)
+            await page.fill("#loginModel_corporateId", CORP_ID)
+            await page.fill("#loginModel_userName",    USERNAME)
+            await page.fill("#loginModel_password",    PASSWORD)
 
-            await safe_click(page,
-                ['button:text("Login")', 'input[type="submit"]', '#btnLogin', 'button[type="submit"]'],
-                "Login"
+            await safe_click(
+                page,
+                [
+                    'button.auth-submit[type="submit"]',
+                    'button[type="submit"]',
+                    'button:has-text("Sign In")',
+                ],
+                "Sign In",
+            )
+
+            await page.wait_for_url(re.compile(r"/Dashboard/Details", re.IGNORECASE), timeout=30_000)
+            await page.locator('.nd-banner-eyebrow, a[href="#Reports"]').first.wait_for(
+                state="visible", timeout=20_000
             )
             await page.wait_for_load_state("networkidle")
-            print("  ✅ Logged in.")
-            await asyncio.sleep(2)
+            print(f"  ✅ Logged in — {page.url}")
+
+            # Dismiss optional SweetAlert warning (e.g. 'Change your password')
+            await dismiss_post_login_popups(page)
+            await asyncio.sleep(0.5)
 
             # ── 2. Daily Report ──────────────────────────────────
             print("\n[2/5] Daily Report …")
-            await nav_to_report_page(page, "Daily Report", "Daily Report")
-
-            try:
-                await safe_click(page,
-                    [
-                        'label:text-is("Daily In/Out")',
-                        'label:text("Daily In/Out")',
-                        'input[type="radio"][value*="In/Out"]',
-                        'input[type="radio"][value*="InOut"]',
-                    ],
-                    "Daily In/Out radio", timeout=5_000
-                )
-            except Exception:
-                print("  ℹ️  Daily In/Out radio not found — may already be selected.")
+            await nav_to_report_page(page, DAILY_REPORT_PATH, DAILY_INOUT_RADIO, "Daily Report")
+            daily_ok = await select_radio(page, DAILY_INOUT_RADIO, "Daily In/Out", timeout=10_000)
+            if not daily_ok:
+                raise RuntimeError("❌ Could not select Daily In/Out radio.")
 
             path = await select_excel_and_download(page, "Daily")
             if path:
                 process_daily_report(path)
                 os.remove(path)
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
 
             # ── 3. Monthly Report (current month) ────────────────
             print("\n[3/5] Monthly Report (current month) …")
-            await nav_to_report_page(page, "Monthly Report", "Monthly Report")
-            await select_month_inout_radio(page)
-            await asyncio.sleep(0.5)
+            await nav_to_report_page(page, MONTHLY_REPORT_PATH, MONTH_INOUT_RADIO, "Monthly Report")
+            month_ok = await select_radio(page, MONTH_INOUT_RADIO, "Month IN/OUT Report", timeout=10_000)
+            if not month_ok:
+                raise RuntimeError("❌ Could not select Month IN/OUT Report radio.")
+
             path = await select_excel_and_download(page, "Monthly")
             if path:
                 process_monthly_report(path)
                 os.remove(path)
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
 
             # ── 4. Previous N Months ──────────────────────────────
             now_ist = datetime.now(IST)
@@ -921,21 +949,20 @@ async def main():
             today_ist = datetime.now(IST).date()
             for i in range(1, NUM_PREV_MONTHS + 1):
                 target_month_first_day = subtract_months(today_ist, i)
-                target_label = target_month_first_day.strftime('%Y-%m')
+                target_label = target_month_first_day.strftime("%Y-%m")
                 print(f"\n  ── Month {i}/{NUM_PREV_MONTHS} → {target_month_first_day.strftime('%B %Y')} ──")
 
-                await nav_to_report_page(page, "Monthly Report", "Monthly Report")
-                await select_month_inout_radio(page)
+                await nav_to_report_page(page, MONTHLY_REPORT_PATH, MONTH_INOUT_RADIO, "Monthly Report")
+                await select_radio(page, MONTH_INOUT_RADIO, "Month IN/OUT Report", timeout=10_000)
 
-                date_ok = await set_punch_date(page, target_month_first_day)
+                date_ok = await set_punch_month(page, target_month_first_day)
                 if not date_ok:
-                    print(f"  ⚠️  Could not set Punch Date for {target_label} — skipping.")
+                    print(f"  ⚠️  Could not set Punch Month for {target_label} — skipping.")
                     continue
 
-                await page.wait_for_load_state("networkidle")
-                await page.wait_for_timeout(1000)
-                await select_month_inout_radio(page)
-                await page.wait_for_timeout(500)
+                # Defensive re-check in case picking a month resets the radio
+                await select_radio(page, MONTH_INOUT_RADIO, "Month IN/OUT Report", timeout=5_000)
+                await asyncio.sleep(0.4)
 
                 path = await select_excel_and_download(page, f"Month-{target_label}")
                 if path:
@@ -948,8 +975,10 @@ async def main():
                         print(f"  🔎 Sample dates found in downloaded file: {found_dates[:5]}")
                         target_mm_yyyy = target_month_first_day.strftime("%m/%Y")
                         if found_dates and not any(d.endswith(target_mm_yyyy) for d in found_dates):
-                            print(f"  ⚠️  WARNING: downloaded file does not appear to contain "
-                                  f"{target_month_first_day.strftime('%B %Y')} dates.")
+                            print(
+                                f"  ⚠️  WARNING: downloaded file does not appear to contain "
+                                f"{target_month_first_day.strftime('%B %Y')} dates."
+                            )
                     except Exception as e:
                         print(f"  ⚠️  Could not pre-check downloaded file contents: {e}")
 
@@ -958,15 +987,11 @@ async def main():
                 else:
                     print(f"  ⚠️  Skipped {target_month_first_day.strftime('%B %Y')} — download failed.")
 
-                await asyncio.sleep(2)
+                await asyncio.sleep(1.5)
 
             print("\n[5/5] ✅ All done.")
 
         except Exception:
-            # Full traceback + a screenshot of exactly what the browser
-            # looked like when it died. Upload TEMP_DIR as a workflow
-            # artifact (see workflow YAML) to inspect CRASH_final_state.png
-            # after a failed run.
             print("\n" + "=" * 60)
             print("  ❌ SCRIPT CRASHED — FULL TRACEBACK BELOW")
             print("=" * 60)
@@ -979,7 +1004,7 @@ async def main():
             except Exception:
                 pass
             await browser.close()
-            raise  # re-raise so the GitHub Actions job is correctly marked as failed
+            raise
 
         else:
             await browser.close()
